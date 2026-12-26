@@ -15,11 +15,13 @@
 //     every symbol in a falling window.
 //   * At most four names, each capped at 24% of equity (just under the
 //     25% max-weight guardrail), sized inversely to volatility, with
-//     staged entries (a fresh name gets ~13% first, topped up only if
-//     the trend persists) and trims when a winner breaches the cap.
-//   * Exits run every bar: hard stop, trailing stop, trend-break exit,
-//     and a cooldown after stop-outs. Full rebalances run every 6 bars
-//     with hysteresis so held names near the top are kept.
+//     staged entries (a fresh name gets ~13% first in a broad tape, less
+//     when breadth is thin, topped up only if the trend persists) and
+//     trims when a winner breaches the cap.
+//   * Exits run every bar: volatility-aware stops (calm names stop out
+//     tighter than the flat -4% / -3.2% caps, wild names never looser),
+//     trend-break exit, and a cooldown after stop-outs. Full rebalances
+//     run every 6 bars with hysteresis so held names near the top are kept.
 //   * A minimum-trades safeguard rotates a tiny slice late in the window
 //     if the strategy has been too quiet for the 8-trade guardrail.
 //
@@ -43,6 +45,7 @@ const CASH_RESERVE = 0.02;
 const MIN_TRADE_CHECK_BAR = 46;
 const MIN_TRADE_TARGET = 11;
 const STAGED_ENTRY_WEIGHT = 0.13; // first slice for a fresh name
+const STAGED_ENTRY_WEIGHT_THIN_BREADTH = 0.09; // ...when few names trend up
 
 interface SymbolState {
   closes: number[];
@@ -90,6 +93,28 @@ function volatility(closes: number[], n: number): number {
   const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
   const varr = rets.reduce((a, r) => a + (r - mean) ** 2, 0) / rets.length;
   return Math.max(Math.sqrt(varr), 0.0015);
+}
+
+// Volatility-aware stop tightening: a calm name (hourly vol ~0.7%) that
+// drops 2.5% has genuinely broken, so it stops out there instead of
+// riding to the flat -4%; a wild name keeps the original caps and never
+// gets a looser stop than before. Floors keep the stops outside normal
+// one-bar noise for the calmest symbols.
+function stopThresholds(vol: number | undefined): { hard: number; trail: number } {
+  if (vol === undefined || !(vol > 0)) return { hard: HARD_STOP, trail: TRAIL_STOP };
+  const hard = -Math.min(-HARD_STOP, Math.max(0.025, 3.6 * vol));
+  const trail = -Math.min(-TRAIL_STOP, Math.max(0.02, 2.8 * vol));
+  return { hard, trail };
+}
+
+// Breadth-aware first slice: a fresh name only earns the full staged
+// entry when most of the universe is trending up; in a thin tape the
+// first slice shrinks so a lone false breakout costs less while the
+// regime gauge is still deciding.
+function stagedEntryWeight(breadth: number): number {
+  if (breadth >= 0.65) return STAGED_ENTRY_WEIGHT;
+  if (breadth >= 0.45) return (STAGED_ENTRY_WEIGHT + STAGED_ENTRY_WEIGHT_THIN_BREADTH) / 2;
+  return STAGED_ENTRY_WEIGHT_THIN_BREADTH;
 }
 
 interface Scored {
@@ -167,6 +192,8 @@ function onBatch(state: BarsState): OrderInput[] {
     .sort((a, b) => b.score - a.score || (a.symbol < b.symbol ? -1 : 1));
   const bySymbol = new Map(scored.map((s) => [s.symbol, s]));
   const exposure = regimeExposure(scored);
+  const breadth = scored.length > 0
+    ? scored.filter((s) => s.aboveTrend).length / scored.length : 0;
 
   // Exits first: stops run every bar, not just on rebalance bars.
   const soldThisBar = new Set<string>();
@@ -182,11 +209,12 @@ function onBatch(state: BarsState): OrderInput[] {
     const momentumDead = sc !== undefined
       && ((seq % REBALANCE_EVERY === 0 && sc.score < KEEP_SCORE_MIN)
         || (!sc.aboveTrend && (sc.mom6 ?? 0) < -0.008));
-    if (pnl <= HARD_STOP || offPeak <= TRAIL_STOP || momentumDead
-        || exposure < 0.18) {
+    const stops = stopThresholds(sc?.vol);
+    const stoppedOut = pnl <= stops.hard || offPeak <= stops.trail;
+    if (stoppedOut || momentumDead || exposure < 0.18) {
       orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
       soldThisBar.add(symbol);
-      if (pnl <= HARD_STOP || offPeak <= TRAIL_STOP) {
+      if (stoppedOut) {
         s.cooldownUntil = seq + COOLDOWN_BARS;
       }
       s.peakSinceEntry = 0;
@@ -253,8 +281,9 @@ function onBatch(state: BarsState): OrderInput[] {
         : 0;
       const wantValue = wantWeight * equity;
       let buy = wantValue - heldValue;
-      // Staged entries: a fresh name gets at most ~13% first.
-      if (heldValue === 0) buy = Math.min(buy, equity * STAGED_ENTRY_WEIGHT);
+      // Staged entries: a fresh name gets at most ~13% first, less when
+      // breadth is thin (see stagedEntryWeight).
+      if (heldValue === 0) buy = Math.min(buy, equity * stagedEntryWeight(breadth));
       if (heldValue > 0 && buy < equity * 0.04) return;
       buy = Math.min(buy, spendable, Number(state.weightRoom(t.symbol)));
       if (buy < Math.max(minNotional * 2, equity * 0.015)) return;
